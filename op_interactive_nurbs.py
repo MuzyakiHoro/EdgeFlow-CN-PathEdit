@@ -165,17 +165,22 @@ def sync_mesh_from_curve(scene=None):
             polyline = [c2m @ p for p in polyline_curve]
 
             orig_pts = [Vector(c) for c in chain["orig_coords"]]
+            vis_pts = [Vector(c) for c in chain.get("visual_coords", chain["orig_coords"])]
+            mod_offsets = [Vector(c) for c in chain.get("mod_offsets", [(0.0, 0.0, 0.0)] * len(orig_pts))]
             is_cyclic = bool(spline.use_cyclic_u)
             v_indices = chain["vert_indices"]
 
-            mapped = nurbs_util.remap_loop_onto_polyline(orig_pts, polyline, is_cyclic, space_evenly)
+            # Map using visual coordinates so Shrinkwrap/deform modifiers stay 100% aligned!
+            mapped_vis = nurbs_util.remap_loop_onto_polyline(vis_pts, polyline, is_cyclic, space_evenly)
             if not is_cyclic and not pin_ends and len(polyline) >= 2:
-                mapped[0] = polyline[0].copy()
-                mapped[-1] = polyline[-1].copy()
+                mapped_vis[0] = polyline[0].copy()
+                mapped_vis[-1] = polyline[-1].copy()
 
-            for v_idx, orig_co, new_co in zip(v_indices, orig_pts, mapped):
+            # Convert visual target positions back into raw mesh vertex space by removing modifier offset
+            for v_idx, orig_co, new_vis, m_off in zip(v_indices, orig_pts, mapped_vis, mod_offsets):
                 if 0 <= v_idx < v_len:
-                    vert_updates.setdefault(v_idx, []).append((orig_co, new_co))
+                    new_raw = new_vis - m_off
+                    vert_updates.setdefault(v_idx, []).append((orig_co, new_raw))
 
         for v_idx, candidates in vert_updates.items():
             if len(candidates) == 1:
@@ -300,16 +305,53 @@ class EdgeFlowPathProps(bpy.types.PropertyGroup):
     )
     corner_angle: IntProperty(
         name="尖角拆分角度 (°)",
-        default=65,
+        default=55,
         min=25,
         max=160,
         description="闭合环中转折角大于该角度的顶点将被识别为尖角并自动拆开（圆环等平滑闭环不受影响）",
     )
 
 
+def get_deform_only_eval_coords(context, mesh_obj):
+    """
+    Evaluate vertex positions after deform-only viewport modifiers (e.g. Shrinkwrap,
+    Lattice, Armature, SimpleDeform) while temporarily bypassing topology-changing
+    modifiers (Subsurf, Mirror, Solidify, Bevel, etc.) so vertex indices match 1-to-1.
+    Must be called in OBJECT mode.
+    """
+    topo_types = {'SUBSURF', 'MULTIRES', 'MIRROR', 'SOLIDIFY', 'BEVEL', 'ARRAY', 'BOOLEAN', 'REMESH', 'DECIMATE', 'WELD', 'TRIANGULATE', 'NODES'}
+    deform_active = any(m.show_viewport and m.type not in topo_types for m in mesh_obj.modifiers)
+    if not deform_active:
+        return None
+
+    saved = []
+    for m in mesh_obj.modifiers:
+        if m.show_viewport and m.type in topo_types:
+            saved.append((m, m.show_viewport))
+            m.show_viewport = False
+
+    eval_coords = None
+    try:
+        depsgraph = context.evaluated_depsgraph_get()
+        depsgraph.update()
+        ev_obj = mesh_obj.evaluated_get(depsgraph)
+        ev_me = ev_obj.to_mesh()
+        if ev_me is not None and len(ev_me.vertices) == len(mesh_obj.data.vertices):
+            eval_coords = [v.co.copy() for v in ev_me.vertices]
+        if ev_me is not None:
+            ev_obj.to_mesh_clear()
+    finally:
+        for m, st in saved:
+            m.show_viewport = st
+        if saved:
+            context.evaluated_depsgraph_get().update()
+
+    return eval_coords
+
+
 class InteractiveNurbsCurveOP(bpy.types.Operator):
     bl_idname = "mesh.interactive_nurbs_curve"
-    bl_label = "进入路径曲线编辑 (原生控制点)"
+    bl_label = "原生路径曲线编辑 (实验性)"
     bl_options = {'REGISTER', 'UNDO'}
     bl_description = (
         "将选中的单条或多条不相邻边线生成原生 Blender 路径曲线（带黄绿控制点与蓝色曲率线）：\n"
@@ -330,46 +372,76 @@ class InteractiveNurbsCurveOP(bpy.types.Operator):
     def execute(self, context):
         mesh_obj = context.active_object
         bm = bmesh.from_edit_mesh(mesh_obj.data)
+        bm.verts.index_update()
+        bm.edges.index_update()
         bm.verts.ensure_lookup_table()
-        props = context.scene.edgeflow_path_props
-        raw_chains = nurbs_util.extract_ordered_chains(
-            bm,
-            split_sharp_corners=props.split_sharp_corners,
-            corner_angle_deg=float(props.corner_angle),
-        )
+        bm.edges.ensure_lookup_table()
 
-        if not raw_chains:
+        props = context.scene.edgeflow_path_props
+        # First extract raw unsplit chains while still in Edit Mode
+        raw_unsplit = nurbs_util.extract_ordered_chains(bm, split_sharp_corners=False)
+
+        if not raw_unsplit:
             self.report({'WARNING'}, "路径曲线编辑：请先选中至少 1 条由 3 个以上连续顶点组成的边线")
             return {'CANCELLED'}
 
+        # Exit mesh edit mode FIRST so we can evaluate true viewport deform modifiers (Shrinkwrap, etc.)
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        eval_coords = get_deform_only_eval_coords(context, mesh_obj)
+
+        # Now split cyclic loops at sharp corners using post-modifier visual positions!
+        raw_chains = []
+        if props.split_sharp_corners:
+            bm_tmp = bmesh.new()
+            bm_tmp.from_mesh(mesh_obj.data)
+            bm_tmp.verts.ensure_lookup_table()
+            for vert_indices, is_cyclic in raw_unsplit:
+                if is_cyclic:
+                    raw_chains.extend(
+                        nurbs_util.split_cyclic_at_sharp_corners(
+                            bm_tmp, vert_indices, float(props.corner_angle), eval_coords=eval_coords
+                        )
+                    )
+                else:
+                    raw_chains.append((vert_indices, False))
+            bm_tmp.free()
+        else:
+            raw_chains = raw_unsplit
+
+        me_verts = mesh_obj.data.vertices
         session_chains = []
         for vert_indices, is_cyclic in raw_chains:
-            orig_coords = [tuple(bm.verts[i].co) for i in vert_indices]
+            orig_coords = [tuple(me_verts[i].co) for i in vert_indices]
+            if eval_coords is not None:
+                visual_coords = [tuple(eval_coords[i]) for i in vert_indices]
+                mod_offsets = [tuple(eval_coords[i] - me_verts[i].co) for i in vert_indices]
+            else:
+                visual_coords = list(orig_coords)
+                mod_offsets = [(0.0, 0.0, 0.0) for _ in vert_indices]
             session_chains.append({
                 "vert_indices": list(vert_indices),
                 "orig_coords": orig_coords,
+                "visual_coords": visual_coords,
+                "mod_offsets": mod_offsets,
                 "is_cyclic": bool(is_cyclic),
             })
-
-        # Exit mesh edit mode so mesh_obj.data.vertices can be updated live in real time
-        bpy.ops.object.mode_set(mode='OBJECT')
 
         # Create ONE native Blender NURBS Path Curve object containing ALL splines!
         curve_data = bpy.data.curves.new(name="_EdgeFlow_PathCurve", type='CURVE')
         curve_data.dimensions = '3D'
         curve_data.resolution_u = 24
 
-        props = context.scene.edgeflow_path_props
         for ch in session_chains:
-            orig_coords = ch["orig_coords"]
+            vis_coords = ch["visual_coords"]
             is_cyclic = ch["is_cyclic"]
             spline = curve_data.splines.new(type='NURBS')
-            spline.points.add(len(orig_coords) - 1)
-            for pt, co in zip(spline.points, orig_coords):
+            spline.points.add(len(vis_coords) - 1)
+            for pt, co in zip(spline.points, vis_coords):
                 pt.co = (co[0], co[1], co[2], 1.0)
             spline.use_cyclic_u = is_cyclic
             spline.use_endpoint_u = not is_cyclic
-            spline.order_u = max(2, min(props.order, len(orig_coords)))
+            spline.order_u = max(2, min(props.order, len(vis_coords)))
 
         curve_obj = bpy.data.objects.new(name="_EdgeFlow_PathCurve", object_data=curve_data)
         curve_obj.matrix_world = mesh_obj.matrix_world.copy()

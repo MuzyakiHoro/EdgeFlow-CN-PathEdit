@@ -5,23 +5,27 @@ import bmesh
 from collections import defaultdict
 
 
-def split_cyclic_at_sharp_corners(bm, vert_indices, angle_threshold_deg=65.0):
+def split_cyclic_at_sharp_corners(bm, vert_indices, angle_threshold_deg=55.0, eval_coords=None):
     """
     Split a closed (cyclic) loop into open curves at sharp turning corners
     (e.g. hair strand root & tip where two boundary edges meet at a sharp point).
-    - 0 sharp corners -> keep as 1 smooth cyclic loop.
-    - 1 sharp corner  -> open teardrop curve starting & ending at that corner vertex.
-    - >=2 sharp corners -> split into N independent open curves between corners.
+    Uses `eval_coords` (post-modifier visual positions) when available so
+    Shrinkwrap/deform modifiers with on_cage match what the user sees!
     """
     n = len(vert_indices)
     if n < 3:
         return [(vert_indices, True)]
 
+    def get_co(v_idx):
+        if eval_coords is not None and 0 <= v_idx < len(eval_coords):
+            return eval_coords[v_idx]
+        return bm.verts[v_idx].co
+
     corners = []
     for i in range(n):
-        p_prev = bm.verts[vert_indices[(i - 1) % n]].co
-        p_curr = bm.verts[vert_indices[i]].co
-        p_next = bm.verts[vert_indices[(i + 1) % n]].co
+        p_prev = get_co(vert_indices[(i - 1) % n])
+        p_curr = get_co(vert_indices[i])
+        p_next = get_co(vert_indices[(i + 1) % n])
         v1 = p_curr - p_prev
         v2 = p_next - p_curr
         if v1.length > 1e-8 and v2.length > 1e-8:
@@ -56,7 +60,7 @@ def split_cyclic_at_sharp_corners(bm, vert_indices, angle_threshold_deg=65.0):
     return result if result else [(vert_indices, True)]
 
 
-def extract_ordered_chains(bm, split_sharp_corners=False, corner_angle_deg=65.0):
+def extract_ordered_chains(bm, split_sharp_corners=False, corner_angle_deg=55.0, eval_coords=None):
     """
     Extract ordered vertex chains from selected edges (works for BOTH
     mesh surface edges AND standalone wire edges with zero faces!).
@@ -129,7 +133,7 @@ def extract_ordered_chains(bm, split_sharp_corners=False, corner_angle_deg=65.0)
             chain, is_cyc = walk_from(start_v, first_edge=e.index)
             if len(chain) >= 3:
                 if is_cyc and split_sharp_corners:
-                    chains.extend(split_cyclic_at_sharp_corners(bm, chain, corner_angle_deg))
+                    chains.extend(split_cyclic_at_sharp_corners(bm, chain, corner_angle_deg, eval_coords=eval_coords))
                 else:
                     chains.append((chain, is_cyc))
 

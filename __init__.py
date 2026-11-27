@@ -55,7 +55,7 @@ def menu_func_edges(self, context):
     layout.separator()
     layout.operator_context = "INVOKE_DEFAULT"
 
-    layout.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text='原生路径曲线编辑 (拖控制点)')
+    layout.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text='原生路径曲线编辑 (实验性)')
     layout.operator(op_set_edge_flow.SetEdgeFlowOP.bl_idname, text='设置边流 (Set Flow)')
     layout.operator(op_set_edge_curve.SetEdgeCurveOP.bl_idname, text='设置边曲线 (Set Curve)')
     layout.operator(op_set_edge_linear.SetEdgeLinearOP.bl_idname, text='设置边拉直 (Set Linear)')
@@ -65,7 +65,7 @@ def menu_func_vertices(self, context):
     layout.separator()
     layout.operator_context = "INVOKE_DEFAULT"
 
-    layout.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text='原生路径曲线编辑 (拖控制点)')
+    layout.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text='原生路径曲线编辑 (实验性)')
 
 
 list_insertion_options = [
@@ -114,9 +114,9 @@ class VIEW3D_MT_edit_mesh_set_flow(Menu):
 
         mesh_select_mode = context.scene.tool_settings.mesh_select_mode[:3]
         if mesh_select_mode == (True, False, False):
-            layout.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text='原生路径曲线编辑 (拖控制点)')
+            layout.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text='原生路径曲线编辑 (实验性)')
         elif mesh_select_mode == (False, True, False):
-            layout.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text='原生路径曲线编辑 (拖控制点)')
+            layout.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text='原生路径曲线编辑 (实验性)')
             layout.operator(op_set_edge_flow.SetEdgeFlowOP.bl_idname, text='设置边流 (Set Flow)')
             layout.operator(op_set_edge_curve.SetEdgeCurveOP.bl_idname, text='设置边曲线 (Set Curve)')
             layout.operator(op_set_edge_linear.SetEdgeLinearOP.bl_idname, text='设置边拉直 (Set Linear)')
@@ -170,7 +170,7 @@ class VIEW3D_PT_edgeflow(bpy.types.Panel):
 
         props = context.scene.edgeflow_path_props
         col = layout.column(align=True)
-        col.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text="原生路径曲线编辑 (拖控制点)", icon='CURVE_PATH')
+        col.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text="原生路径曲线编辑 (实验性)", icon='CURVE_PATH')
         row = col.row(align=True)
         row.prop(props, "split_sharp_corners")
         if props.split_sharp_corners:
