@@ -13,6 +13,8 @@ _SESSION = {
     "curve_name": "",
     # list of dicts: {"vert_indices": [...], "orig_coords": [(x,y,z), ...], "is_cyclic": bool}
     "chains": [],
+    # Cached reference sampled curves per spline so consecutive +/- clicks never accumulate drift!
+    "resample_ref": {},
     "orig_show_wire": False,
     "orig_show_all_edges": False,
     "updating": False,
@@ -185,6 +187,8 @@ def depsgraph_handler(scene, depsgraph):
     for upd in depsgraph.updates:
         orig_id = getattr(upd.id, "original", upd.id)
         if orig_id == curve_obj or orig_id == curve_obj.data:
+            # User edited the curve manually -> invalidate resample reference cache
+            _SESSION["resample_ref"].clear()
             sync_mesh_from_curve(scene)
             return
 
@@ -201,6 +205,7 @@ def cleanup_session_handlers():
     _SESSION["mesh_name"] = ""
     _SESSION["curve_name"] = ""
     _SESSION["chains"] = []
+    _SESSION["resample_ref"] = {}
     _SESSION["updating"] = False
 
 
@@ -477,11 +482,188 @@ class CancelNurbsPathOP(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _bspline_basis_all(n_ctrl, degree, knots, u):
+    """Evaluate all B-spline basis functions N_{0..n_ctrl-1, degree}(u) via exact Cox-de Boor."""
+    p = degree
+    u_min = knots[p]
+    u_max = knots[n_ctrl]
+
+    if u <= u_min:
+        N = [0.0] * n_ctrl
+        N[0] = 1.0
+        return N
+    if u >= u_max:
+        N = [0.0] * n_ctrl
+        N[n_ctrl - 1] = 1.0
+        return N
+
+    # Degree 0 has m = len(knots) - 1 = n_ctrl + p spans; each elevation shrinks by 1 -> n_ctrl
+    m = len(knots) - 1
+    N = [1.0 if (knots[i] <= u < knots[i + 1]) else 0.0 for i in range(m)]
+
+    for d in range(1, p + 1):
+        cnt = m - d
+        N_next = [0.0] * cnt
+        for i in range(cnt):
+            d1 = knots[i + d] - knots[i]
+            d2 = knots[i + d + 1] - knots[i + 1]
+            v1 = ((u - knots[i]) / d1) * N[i] if (d1 > 1e-12 and N[i] != 0.0) else 0.0
+            v2 = ((knots[i + d + 1] - u) / d2) * N[i + 1] if (d2 > 1e-12 and N[i + 1] != 0.0) else 0.0
+            N_next[i] = v1 + v2
+        N = N_next
+    return N
+
+
+def _solve_linear_3d(A, rhs_xyz):
+    """Solve m x m linear system A * X = rhs_xyz (3 columns: X, Y, Z) with partial pivoting."""
+    m = len(A)
+    M = [row[:] + [rhs_xyz[i][0], rhs_xyz[i][1], rhs_xyz[i][2]] for i, row in enumerate(A)]
+
+    for col in range(m):
+        # Partial pivot
+        pivot = max(range(col, m), key=lambda r: abs(M[r][col]))
+        if abs(M[pivot][col]) < 1e-12:
+            return None
+        if pivot != col:
+            M[col], M[pivot] = M[pivot], M[col]
+
+        piv_val = M[col][col]
+        for j in range(col, m + 3):
+            M[col][j] /= piv_val
+
+        for r in range(m):
+            if r == col:
+                continue
+            factor = M[r][col]
+            if abs(factor) > 1e-15:
+                for j in range(col, m + 3):
+                    M[r][j] -= factor * M[col][j]
+
+    return [Vector((M[i][m], M[i][m + 1], M[i][m + 2])) for i in range(m)]
+
+
+def fit_nurbs_control_points(sampled, new_count, order_u, is_cyclic):
+    """
+    Least-squares NURBS control-point fitting with iterative parameter refinement
+    so increasing or decreasing the control-point count preserves the exact blue
+    curve shape & curvature instead of shrinking/flattening it!
+    """
+    if len(sampled) < 2 or new_count < 2:
+        return [p.copy() for p in sampled[:new_count]]
+
+    # Use dense uniformly-parameterized points directly from the current NURBS curve
+    # (preserving natural parametric speed avoids artificial distortion when refitting!)
+    if is_cyclic and len(sampled) > 2 and (sampled[0] - sampled[-1]).length < 1e-6:
+        Q = [p.copy() for p in sampled[:-1]]
+    else:
+        Q = [p.copy() for p in sampled]
+
+    M = len(Q)
+    K = new_count
+    k = max(2, min(order_u, K))
+    p = k - 1
+
+    if not is_cyclic:
+        P0 = Q[0].copy()
+        Pn = Q[-1].copy()
+        if K == 2:
+            return [P0, Pn]
+
+        num_internal = K - k
+        internal = [(i + 1) / (num_internal + 1) for i in range(num_internal)] if num_internal > 0 else []
+        knots = [0.0] * k + internal + [1.0] * k
+        params = [s / float(M - 1) for s in range(M)]
+
+        def solve_open(u_list):
+            m_inner = K - 2
+            ATA = [[0.0] * m_inner for _ in range(m_inner)]
+            ATR = [[0.0, 0.0, 0.0] for _ in range(m_inner)]
+            for s in range(1, M - 1):
+                N = _bspline_basis_all(K, p, knots, u_list[s])
+                res = Q[s] - P0 * N[0] - Pn * N[K - 1]
+                for a in range(m_inner):
+                    na = N[a + 1]
+                    if na == 0.0:
+                        continue
+                    ATR[a][0] += na * res.x
+                    ATR[a][1] += na * res.y
+                    ATR[a][2] += na * res.z
+                    for b in range(a, m_inner):
+                        nb = N[b + 1]
+                        if nb != 0.0:
+                            ATA[a][b] += na * nb
+            for a in range(m_inner):
+                ATA[a][a] += 1e-8
+                for b in range(a + 1, m_inner):
+                    ATA[b][a] = ATA[a][b]
+            sol = _solve_linear_3d(ATA, ATR)
+            return None if sol is None else ([P0] + sol + [Pn])
+
+        ctrl = solve_open(params)
+        if ctrl is None:
+            return [Q[round(i * (M - 1) / (K - 1))].copy() for i in range(K)]
+
+        # 2 rounds of closest-point parameter refinement (dramatically reduces error when reducing CPs!)
+        for _ in range(2):
+            eval_n = max(96, M)
+            eval_u = [i / float(eval_n) for i in range(eval_n + 1)]
+            eval_pts = [nurbs_util.eval_de_boor(ctrl, knots, p, u) for u in eval_u]
+            new_params = [0.0]
+            for s in range(1, M - 1):
+                qs = Q[s]
+                best_i = min(range(eval_n + 1), key=lambda i: (eval_pts[i] - qs).length_squared)
+                new_params.append(eval_u[best_i])
+            new_params.append(1.0)
+            refined = solve_open(new_params)
+            if refined is not None:
+                ctrl = refined
+                params = new_params
+        return ctrl
+    else:
+        n_ext = K + p
+        knots = [float(i) for i in range(n_ext + k)]
+        u_start = float(p)
+        u_end = float(K + p)
+        span = u_end - u_start
+
+        ATA = [[0.0] * K for _ in range(K)]
+        ATR = [[0.0, 0.0, 0.0] for _ in range(K)]
+
+        for s in range(M):
+            u = u_start + span * (s / float(M))
+            N_ext = _bspline_basis_all(n_ext, p, knots, u)
+            N = [0.0] * K
+            for r in range(n_ext):
+                N[r % K] += N_ext[r]
+            qs = Q[s]
+            for a in range(K):
+                na = N[a]
+                if na == 0.0:
+                    continue
+                ATR[a][0] += na * qs.x
+                ATR[a][1] += na * qs.y
+                ATR[a][2] += na * qs.z
+                for b in range(a, K):
+                    nb = N[b]
+                    if nb != 0.0:
+                        ATA[a][b] += na * nb
+
+        for a in range(K):
+            ATA[a][a] += 1e-8
+            for b in range(a + 1, K):
+                ATA[b][a] = ATA[a][b]
+
+        sol = _solve_linear_3d(ATA, ATR)
+        if sol is None:
+            return [Q[round(i * M / K) % M].copy() for i in range(K)]
+        return sol
+
+
 class ResampleControlPointsOP(bpy.types.Operator):
     bl_idname = "mesh.resample_nurbs_path_controls"
     bl_label = "调整控制点数量"
     bl_options = {'REGISTER', 'UNDO'}
-    bl_description = "增减路径曲线的控制点数量（若选中了某几条线的控制点，仅调整选中线；未选中则调整全部线）"
+    bl_description = "增减路径曲线的控制点数量并自动反求控制点以保持当前曲率不变（选中某条线时仅调整选中线；未选中则调整全部线）"
 
     delta: IntProperty(default=1)
 
@@ -519,50 +701,39 @@ class ResampleControlPointsOP(bpy.types.Operator):
                 continue
 
             changed = True
-            sampled = sample_blender_nurbs_spline(sp, samples_per_seg=24)
-            arc = [0.0]
-            for i in range(1, len(sampled)):
-                arc.append(arc[-1] + (sampled[i] - sampled[i - 1]).length)
-            total = arc[-1] if arc else 0.0
-            new_pts = []
-            denom = float(new_count if is_cyclic else (new_count - 1))
-            seg = 0
-            for k in range(new_count):
-                if not is_cyclic and k == 0:
-                    new_pts.append(sampled[0].copy())
-                    continue
-                if not is_cyclic and k == new_count - 1:
-                    new_pts.append(sampled[-1].copy())
-                    continue
-                target = (k / denom) * total
-                while seg < len(sampled) - 2 and arc[seg + 1] < target:
-                    seg += 1
-                l0, l1 = arc[seg], arc[seg + 1]
-                t = 0.0 if (l1 - l0) < 1e-12 else max(0.0, min(1.0, (target - l0) / (l1 - l0)))
-                new_pts.append(sampled[seg].lerp(sampled[seg + 1], t))
-
-            rebuilt_specs.append((new_pts, is_cyclic, max(2, min(cur_order, len(new_pts)))))
+            # Use cached reference blue curve across consecutive +/- clicks (zero cumulative drift!)
+            ref_cache = _SESSION["resample_ref"]
+            if s_idx not in ref_cache:
+                ref_cache[s_idx] = sample_blender_nurbs_spline(sp, samples_per_seg=32)
+            sampled = ref_cache[s_idx]
+            new_order = max(2, min(cur_order, new_count))
+            new_pts = fit_nurbs_control_points(sampled, new_count, new_order, is_cyclic)
+            rebuilt_specs.append((new_pts, is_cyclic, new_order))
 
         if not changed:
             return {'CANCELLED'}
 
         was_edit = (context.active_object == curve_obj and curve_obj.mode == 'EDIT')
-        if was_edit:
-            bpy.ops.object.mode_set(mode='OBJECT')
+        _SESSION["updating"] = True
+        try:
+            if was_edit:
+                bpy.ops.object.mode_set(mode='OBJECT')
 
-        curve_obj.data.splines.clear()
-        for pts, is_cyclic, order_u in rebuilt_specs:
-            new_sp = curve_obj.data.splines.new('NURBS')
-            new_sp.points.add(len(pts) - 1)
-            for pt, co in zip(new_sp.points, pts):
-                pt.co = (co.x, co.y, co.z, 1.0)
-            new_sp.use_cyclic_u = is_cyclic
-            new_sp.use_endpoint_u = not is_cyclic
-            new_sp.order_u = order_u
+            curve_obj.data.splines.clear()
+            for pts, is_cyclic, order_u in rebuilt_specs:
+                new_sp = curve_obj.data.splines.new('NURBS')
+                new_sp.points.add(len(pts) - 1)
+                for pt, co in zip(new_sp.points, pts):
+                    pt.co = (co.x, co.y, co.z, 1.0)
+                new_sp.use_cyclic_u = is_cyclic
+                new_sp.use_endpoint_u = not is_cyclic
+                new_sp.order_u = order_u
 
-        if was_edit:
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.curve.select_all(action='DESELECT')
+            if was_edit:
+                bpy.ops.object.mode_set(mode='EDIT')
+                bpy.ops.curve.select_all(action='DESELECT')
+        finally:
+            _SESSION["updating"] = False
 
         sync_mesh_from_curve(context.scene)
         return {'FINISHED'}
