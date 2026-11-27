@@ -1,0 +1,26 @@
+schema_version = "1.0.0"
+
+id = "EdgeFlow"
+version = "1.2.0"
+name = "EdgeFlow 边流 (中文路径曲线增强版)"
+tagline = "EdgeFlow 中文汉化 + N 面板集成 + 原生多线 NURBS 路径曲线实时编辑网格"
+maintainer = "Benjamin Sauder (Modified by MuzyakiHoro & Antigravity)"
+type = "add-on"
+
+website = "https://github.com/BenjaminSauder/EdgeFlow/"
+
+tags = ["Mesh", "Modeling"]
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/.resource/",
+  "/.git/",
+  "/.vscode/",
+  "/*.zip",
+]
