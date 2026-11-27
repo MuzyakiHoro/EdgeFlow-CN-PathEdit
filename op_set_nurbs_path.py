@@ -1,15 +1,72 @@
+import math
 import bpy
 from bpy.props import BoolProperty, IntProperty, FloatProperty
 import bmesh
 from collections import defaultdict
 
 
-def extract_ordered_chains(bm):
+def split_cyclic_at_sharp_corners(bm, vert_indices, angle_threshold_deg=65.0):
+    """
+    Split a closed (cyclic) loop into open curves at sharp turning corners
+    (e.g. hair strand root & tip where two boundary edges meet at a sharp point).
+    - 0 sharp corners -> keep as 1 smooth cyclic loop.
+    - 1 sharp corner  -> open teardrop curve starting & ending at that corner vertex.
+    - >=2 sharp corners -> split into N independent open curves between corners.
+    """
+    n = len(vert_indices)
+    if n < 3:
+        return [(vert_indices, True)]
+
+    corners = []
+    for i in range(n):
+        p_prev = bm.verts[vert_indices[(i - 1) % n]].co
+        p_curr = bm.verts[vert_indices[i]].co
+        p_next = bm.verts[vert_indices[(i + 1) % n]].co
+        v1 = p_curr - p_prev
+        v2 = p_next - p_curr
+        if v1.length > 1e-8 and v2.length > 1e-8:
+            ang = math.degrees(v1.angle(v2))
+            if ang >= angle_threshold_deg:
+                corners.append(i)
+
+    if not corners:
+        return [(vert_indices, True)]
+
+    if len(corners) == 1:
+        c = corners[0]
+        # Open curve starting and ending at the sharp corner (teardrop shape)
+        chain = [vert_indices[(c + k) % n] for k in range(n)] + [vert_indices[c]]
+        return [(chain, False)]
+
+    # >= 2 sharp corners -> split into independent open segments between consecutive corners
+    result = []
+    m = len(corners)
+    for k in range(m):
+        start_i = corners[k]
+        end_i = corners[(k + 1) % m]
+        seg = []
+        idx = start_i
+        while True:
+            seg.append(vert_indices[idx])
+            if idx == end_i:
+                break
+            idx = (idx + 1) % n
+        if len(seg) >= 2:
+            result.append((seg, False))
+    return result if result else [(vert_indices, True)]
+
+
+def extract_ordered_chains(bm, split_sharp_corners=False, corner_angle_deg=65.0):
     """
     Extract ordered vertex chains from selected edges (works for BOTH
     mesh surface edges AND standalone wire edges with zero faces!).
     Returns list of (vert_indices, is_cyclic).
     """
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+
     # Respect exact edge selection first so adjacent parallel selected rows
     # NEVER accidentally pick up unselected vertical connecting edges!
     selected_edges = [e for e in bm.edges if e.select]
@@ -71,7 +128,10 @@ def extract_ordered_chains(bm):
             start_v = e.verts[0].index
             chain, is_cyc = walk_from(start_v, first_edge=e.index)
             if len(chain) >= 3:
-                chains.append((chain, is_cyc))
+                if is_cyc and split_sharp_corners:
+                    chains.extend(split_cyclic_at_sharp_corners(bm, chain, corner_angle_deg))
+                else:
+                    chains.append((chain, is_cyc))
 
     return chains
 
@@ -125,11 +185,13 @@ def sample_nurbs_path(pts, order, is_cyclic, samples_per_seg=16):
         total_samples = max(32, (n - 1) * samples_per_seg)
         return [eval_de_boor(pts, knots, p, s / total_samples) for s in range(total_samples + 1)]
     else:
-        ext_pts = pts + pts[:p]
+        # Phase-aligned periodic uniform B-spline:
+        # Basis peak for middle copy ctrl[0] (index n) is strictly at u = n + (p + 1) / 2.0!
+        ext_pts = pts + pts + pts
         m = len(ext_pts)
         knots = [float(i) for i in range(m + k)]
-        u_start = float(p)
-        u_end = float(n + p)
+        u_start = float(n) + (p + 1) * 0.5
+        u_end = u_start + float(n)
         total_samples = max(48, n * samples_per_seg)
         return [
             eval_de_boor(ext_pts, knots, p, u_start + (u_end - u_start) * (s / total_samples))

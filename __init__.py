@@ -168,8 +168,13 @@ class VIEW3D_PT_edgeflow(bpy.types.Panel):
             row.operator(op_interactive_nurbs.CancelNurbsPathOP.bl_idname, text="取消还原", icon='CANCEL')
             return
 
+        props = context.scene.edgeflow_path_props
         col = layout.column(align=True)
         col.operator(op_interactive_nurbs.InteractiveNurbsCurveOP.bl_idname, text="原生路径曲线编辑 (拖控制点)", icon='CURVE_PATH')
+        row = col.row(align=True)
+        row.prop(props, "split_sharp_corners")
+        if props.split_sharp_corners:
+            col.prop(props, "corner_angle")
 
         layout.separator(factor=0.5)
 

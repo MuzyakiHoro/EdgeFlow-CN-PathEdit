@@ -96,10 +96,12 @@ def sample_blender_nurbs_spline(spline, samples_per_seg=24):
             for s in range(total_samples + 1)
         ]
     else:
-        ext_pts = ctrl_4d + ctrl_4d[:p]
+        # Phase-aligned periodic uniform B-spline (exact zero phase shift vs ctrl_4d[0]!)
+        ext_pts = ctrl_4d + ctrl_4d + ctrl_4d
         m = len(ext_pts)
         knots = [float(i) for i in range(m + k)]
-        u_start, u_end = float(p), float(n + p)
+        u_start = float(n) + (p + 1) * 0.5
+        u_end = u_start + float(n)
         total_samples = max(64, n * samples_per_seg)
         return [
             eval_rational_de_boor(ext_pts, knots, p, u_start + (u_end - u_start) * (s / total_samples))
@@ -149,6 +151,10 @@ def sync_mesh_from_curve(scene=None):
         chains = _SESSION["chains"]
         pair_count = min(len(splines), len(chains))
 
+        # Collect candidate updates per vertex so shared corner endpoints
+        # (from split cyclic loops like hair root/tip) never overwrite a moved point!
+        vert_updates = {}  # v_idx -> list of (orig_co, new_co)
+
         for idx in range(pair_count):
             spline = splines[idx]
             chain = chains[idx]
@@ -169,7 +175,21 @@ def sync_mesh_from_curve(scene=None):
 
             for v_idx, orig_co, new_co in zip(v_indices, orig_pts, mapped):
                 if 0 <= v_idx < v_len:
-                    verts[v_idx].co = orig_co.lerp(new_co, mix)
+                    vert_updates.setdefault(v_idx, []).append((orig_co, new_co))
+
+        for v_idx, candidates in vert_updates.items():
+            if len(candidates) == 1:
+                orig_co, new_co = candidates[0]
+                verts[v_idx].co = orig_co.lerp(new_co, mix)
+            else:
+                # Shared vertex (e.g. hair root/tip corner): prefer any moved endpoint(s)
+                orig_co = candidates[0][0]
+                moved = [nc for oc, nc in candidates if (nc - oc).length > 1e-5]
+                if moved:
+                    avg_co = sum(moved, Vector((0, 0, 0))) / float(len(moved))
+                    verts[v_idx].co = orig_co.lerp(avg_co, mix)
+                else:
+                    verts[v_idx].co = orig_co.copy()
 
         me.update()
     finally:
@@ -273,6 +293,18 @@ class EdgeFlowPathProps(bpy.types.PropertyGroup):
         description="在路径曲线编辑时叠加显示原物体的整体网格线，方便对照周围布线调整曲率（退出后自动恢复原设置）",
         update=on_wire_prop_update,
     )
+    split_sharp_corners: BoolProperty(
+        name="首尾闭合环遇尖角自动拆线",
+        default=True,
+        description="选中首尾相连的闭合环（如头发发根/发梢汇合的尖角）时，自动在急折角处拆分为独立开放曲线，避免尖角被拉圆或扭曲",
+    )
+    corner_angle: IntProperty(
+        name="尖角拆分角度 (°)",
+        default=65,
+        min=25,
+        max=160,
+        description="闭合环中转折角大于该角度的顶点将被识别为尖角并自动拆开（圆环等平滑闭环不受影响）",
+    )
 
 
 class InteractiveNurbsCurveOP(bpy.types.Operator):
@@ -299,7 +331,12 @@ class InteractiveNurbsCurveOP(bpy.types.Operator):
         mesh_obj = context.active_object
         bm = bmesh.from_edit_mesh(mesh_obj.data)
         bm.verts.ensure_lookup_table()
-        raw_chains = nurbs_util.extract_ordered_chains(bm)
+        props = context.scene.edgeflow_path_props
+        raw_chains = nurbs_util.extract_ordered_chains(
+            bm,
+            split_sharp_corners=props.split_sharp_corners,
+            corner_angle_deg=float(props.corner_angle),
+        )
 
         if not raw_chains:
             self.report({'WARNING'}, "路径曲线编辑：请先选中至少 1 条由 3 个以上连续顶点组成的边线")
@@ -620,11 +657,11 @@ def fit_nurbs_control_points(sampled, new_count, order_u, is_cyclic):
                 params = new_params
         return ctrl
     else:
-        n_ext = K + p
+        # Phase-aligned periodic uniform B-spline fitting matching sample_blender_nurbs_spline!
+        n_ext = 3 * K
         knots = [float(i) for i in range(n_ext + k)]
-        u_start = float(p)
-        u_end = float(K + p)
-        span = u_end - u_start
+        u_start = float(K) + (p + 1) * 0.5
+        span = float(K)
 
         ATA = [[0.0] * K for _ in range(K)]
         ATR = [[0.0, 0.0, 0.0] for _ in range(K)]
